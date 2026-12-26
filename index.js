@@ -1,94 +1,151 @@
 import net from "node:net";
 import crypto from "node:crypto";
 
-// --- VarInt ---
+const PROTOCOL = {
+  TRANSFER: 766, // 1.20.5: transfers, should_authenticate
+  SESSION_ID: 776, // 26.2
+  X25519: 778, // 26.4
+};
+const KEY_SERVER_ID = "server";
+const FIXED_SALT = Buffer.alloc(24);
+[3195254534265565831n, 8302438179253405948n, 6794457759077931664n].forEach(
+  (n, i) => FIXED_SALT.writeBigInt64BE(n, i * 8),
+);
+const COLORS = [
+  "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple",
+  "gold", "gray", "dark_gray", "blue", "green", "aqua", "red",
+  "light_purple", "yellow", "white",
+];
 
-class VarInt {
-  static read(buffer, offset = 0) {
-    let result = 0,
-      shift = 0;
-    do {
-      const byte = buffer[offset + shift];
-      result |= (byte & 0x7f) << (7 * shift++);
-      if (shift > 5) throw new Error("VarInt too big");
-      if (!(byte & 0x80)) break;
-    } while (true);
-    return { v: result, s: shift };
+// --- 26.4 key exchange ---
+
+/** Mirrors java.util.Random(Arrays.hashCode(digest)), returning both IVs. */
+function deriveIvs(digest) {
+  let hash = 1;
+  for (const byte of digest) hash = (Math.imul(31, hash) + ((byte << 24) >> 24)) | 0;
+
+  const mask = (1n << 48n) - 1n;
+  let state = (BigInt(hash) ^ 0x5deece66dn) & mask;
+  const out = Buffer.alloc(32);
+  for (let i = 0; i < out.length; i += 4) {
+    state = (state * 0x5deece66dn + 0xbn) & mask;
+    out.writeInt32LE(Number(BigInt.asIntN(32, state >> 16n)), i);
+  }
+  return [out.subarray(0, 16), out.subarray(16)];
+}
+
+function deriveSessionKeys({ privateKey, serverDer, clientDer, username, salt, protocolVersion }) {
+  const publicKey = crypto.createPublicKey({ key: clientDer, format: "der", type: "spki" });
+  if (publicKey.asymmetricKeyType !== "x25519") throw new Error("Not an X25519 key");
+
+  const shared = crypto.diffieHellman({ privateKey, publicKey });
+  const hkdfSalt = Buffer.concat([salt, FIXED_SALT]);
+  const names = `a=${KEY_SERVER_ID};b=${username}`;
+  const derive = (label, length) =>
+    Buffer.from(crypto.hkdfSync("sha256", shared, hkdfSalt, label, length));
+  const hmac = (key, parts) =>
+    crypto.createHmac("sha256", key).update(Buffer.concat(parts)).digest();
+
+  const version = Buffer.alloc(4);
+  version.writeInt32BE(protocolVersion);
+  const plus = Buffer.from("+");
+
+  const digest = hmac(derive(`verify;${names}`, 32), [
+    version, plus, salt, plus, Buffer.from([1]), // 1 = should authenticate
+    plus, Buffer.from(KEY_SERVER_ID), plus, serverDer,
+    plus, Buffer.from(username), plus, clientDer,
+  ]);
+  const auth = hmac(derive(`authenticate;${names}`, 32), [serverDer, plus, clientDer]);
+  const [toClientIv, toServerIv] = deriveIvs(digest);
+  const params = `${names};protocol=${protocolVersion}`;
+
+  return {
+    digest,
+    // base32hex of the first 25 bytes (40 chars, no padding)
+    serverId: BigInt(`0x${auth.toString("hex", 0, 25)}`).toString(32).toUpperCase().padStart(40, "0"),
+    outbound: { key: derive(`a_to_b;${params}`, 16), iv: toClientIv },
+    inbound: { key: derive(`b_to_a;${params}`, 16), iv: toServerIv },
+  };
+}
+
+// --- Encoding ---
+
+/** Returns null if the buffer ends before the VarInt does. */
+function readVarInt(buffer, offset = 0) {
+  let value = 0;
+  for (let size = 0; size < 5; size++) {
+    const byte = buffer[offset + size];
+    if (byte === undefined) return null;
+    value |= (byte & 0x7f) << (7 * size);
+    if (!(byte & 0x80)) return { value, size: size + 1 };
+  }
+  throw new Error("VarInt too big");
+}
+
+function varInt(value) {
+  const bytes = [];
+  do {
+    const byte = value & 0x7f;
+    value >>>= 7;
+    bytes.push(value ? byte | 0x80 : byte);
+  } while (value);
+  return Buffer.from(bytes);
+}
+
+const byteArray = (data) => Buffer.concat([varInt(data.length), data]);
+const string = (text) => byteArray(Buffer.from(text, "utf8"));
+const bool = (value) => Buffer.from([value ? 1 : 0]);
+
+class Reader {
+  constructor(buffer) {
+    this.buffer = buffer;
+    this.offset = 0;
   }
 
-  static write(value) {
-    const bytes = [];
-    do {
-      let temp = value & 0x7f;
-      value >>>= 7;
-      if (value) temp |= 0x80;
-      bytes.push(temp);
-    } while (value);
-    return Buffer.from(bytes);
+  get remaining() {
+    return this.buffer.length - this.offset;
+  }
+
+  varInt() {
+    const result = readVarInt(this.buffer, this.offset);
+    if (!result) throw new Error("Truncated packet");
+    this.offset += result.size;
+    return result.value;
+  }
+
+  bytes(length) {
+    return this.buffer.subarray(this.offset, (this.offset += length));
+  }
+
+  byteArray() {
+    return this.bytes(this.varInt());
+  }
+
+  string() {
+    return this.byteArray().toString("utf8");
   }
 }
 
-// --- PacketParser ---
+/** Encodes a Mojang game profile for the Login Success packet. */
+function gameProfile({ id, name, properties = [] }, protocolVersion) {
+  const parts = [
+    Buffer.from(id.replace(/-/g, ""), "hex"),
+    string(name),
+    varInt(properties.length),
+  ];
 
-class PacketParser {
-  static readString(buffer, offset) {
-    const { v: length, s: size } = VarInt.read(buffer, offset);
-    return {
-      v: buffer.toString("utf8", offset + size, offset + size + length),
-      s: size + length,
-    };
+  for (const { name, value, signature } of properties) {
+    parts.push(string(name), string(value), bool(signature));
+    if (signature) parts.push(string(signature));
   }
 
-  static readByteArray(buffer, offset) {
-    const { v: length, s: size } = VarInt.read(buffer, offset);
-    return {
-      v: buffer.slice(offset + size, offset + size + length),
-      s: size + length,
-    };
-  }
+  // strict_error_handling (1.20.5 to 1.21.1)
+  if (protocolVersion === 766 || protocolVersion === 767) parts.push(bool(false));
+  if (protocolVersion >= PROTOCOL.SESSION_ID) parts.push(crypto.randomBytes(16));
+  // options byte: no compression
+  if (protocolVersion >= PROTOCOL.X25519) parts.push(bool(false));
 
-  static writeString(str) {
-    const buf = Buffer.from(str, "utf8");
-    return Buffer.concat([VarInt.write(buf.length), buf]);
-  }
-
-  static writeByteArray(data) {
-    return Buffer.concat([VarInt.write(data.length), data]);
-  }
-
-  static writeUUID(uuid) {
-    return Buffer.from(uuid.replace(/-/g, ""), "hex");
-  }
-
-  /**
-   * Encodes a Mojang Game Profile for the Login Success packet.
-   * Format changed in protocol 776 (26.2): added `strict_error_handling` boolean.
-   */
-  static writeGameProfile(profile, protocolVersion) {
-    const parts = [
-      PacketParser.writeUUID(profile.id),
-      PacketParser.writeString(profile.name),
-      VarInt.write(profile.properties?.length ?? 0),
-    ];
-
-    for (const prop of profile.properties ?? []) {
-      parts.push(PacketParser.writeString(prop.name));
-      parts.push(PacketParser.writeString(prop.value));
-      if (prop.signature) {
-        parts.push(Buffer.from([0x01]));
-        parts.push(PacketParser.writeString(prop.signature));
-      } else {
-        parts.push(Buffer.from([0x00]));
-      }
-    }
-
-    // Protocol 776 (26.2) appended a random session UUID to login_finished
-    if (protocolVersion >= 776) {
-      parts.push(crypto.randomBytes(16));
-    }
-
-    return Buffer.concat(parts);
-  }
+  return Buffer.concat(parts);
 }
 
 // --- Connection ---
@@ -99,9 +156,11 @@ class Connection {
     this.buffer = Buffer.alloc(0);
     this.state = "handshake"; // handshake | status | login | configuration
     this.protocolVersion = 0;
-    this.serverAddress = '';
+    this.serverAddress = "";
     this.verificationToken = null;
-    this.sharedSecret = null;
+    this.keyExchange = null;
+    this.pendingKeys = null;
+    this.queue = Promise.resolve();
     this.username = null;
     this.gameProfile = null;
     this.cipher = null;
@@ -232,327 +291,272 @@ export default class MCConnect {
   #handleConnection(socket) {
     const connection = new Connection(socket);
 
-    socket.on("data", async (data) => {
-      connection.append(data);
-      await this.#process(connection);
+    // Queue chunks so an await (Mojang) can't interleave packet handling
+    socket.on("data", (data) => {
+      connection.queue = connection.queue
+        .then(() => {
+          connection.append(data);
+          return this.#process(connection);
+        })
+        .catch((err) => {
+          console.error("Packet error:", err);
+          this.#disconnect(connection, "Internal error");
+        });
     });
 
     socket.on("error", (err) => {
-      if (
-        !err.message.includes("ECONNRESET") &&
-        !err.message.includes("socket")
-      ) {
+      if (!/ECONNRESET|socket/.test(err.message)) {
         console.error("Connection error:", err);
       }
     });
   }
 
   async #process(connection) {
-    while (connection.buffer.length > 0) {
-      try {
-        const { done, packet } = this.#parse(connection);
-        if (!done) break;
-        await this.#handle(packet, connection);
-        connection.consume(packet.totalSize);
-      } catch (err) {
-        if (err.message.includes("Incomplete")) break;
-        console.error("Packet error:", err);
-        this.#disconnect(connection, "Internal error");
-        break;
-      }
+    let packet;
+    while ((packet = this.#nextPacket(connection))) {
+      await this.#handle(packet, connection);
     }
   }
 
-  #parse(connection) {
-    if (connection.buffer.length < 1) return { done: false };
-    const { v: length, s: lengthSize } = VarInt.read(connection.buffer, 0);
-    const totalSize = lengthSize + length;
-    if (connection.buffer.length < totalSize) throw new Error("Incomplete");
-    const data = connection.buffer.slice(lengthSize, totalSize);
-    const { v: id } = VarInt.read(data, 0);
-    return { done: true, packet: { id, length, data, totalSize } };
+  /** Takes one complete packet off the buffer, or returns null. */
+  #nextPacket(connection) {
+    const length = readVarInt(connection.buffer);
+    if (!length) return null;
+    const end = length.size + length.value;
+    if (connection.buffer.length < end) return null;
+    const reader = new Reader(connection.buffer.subarray(length.size, end));
+    connection.consume(end);
+    return { id: reader.varInt(), reader };
   }
 
-  async #handle(packet, connection) {
-    switch (connection.state) {
-      case "handshake":
-        return this.#handshake(packet, connection);
-      case "status":
-        return this.#status(packet, connection);
-      case "login":
-        return this.#login(packet, connection);
-      case "configuration":
-        return; // nothing to handle before transfer/disconnect
+  #handle({ id, reader }, connection) {
+    switch (`${connection.state}:${id}`) {
+      case "handshake:0":
+        return this.#handshake(reader, connection);
+      case "status:0":
+        return this.#sendStatus(connection);
+      case "status:1":
+        return this.#ping(reader, connection);
+      case "login:0":
+        return this.#loginStart(reader, connection);
+      case "login:1":
+        return connection.protocolVersion >= PROTOCOL.X25519
+          ? this.#keyResponse(reader, connection)
+          : this.#encryptionResponse(reader, connection);
+      case "login:3":
+        return this.#loginAcknowledged(connection);
+      case "login:5":
+        return this.#optionsApplied(connection);
+    }
+  }
+
+  /** Runs a user handler, logging instead of throwing. */
+  #safely(label, handler, ...args) {
+    try {
+      return handler?.(...args);
+    } catch (e) {
+      console.error(`${label} handler error:`, e);
     }
   }
 
   // --- Handshake ---
 
-  async #handshake(packet, connection) {
-    if (packet.id !== 0x00) return;
-    const { protocolVersion, serverAddress, nextState } = this.#parseHandshake(packet.data);
-    connection.protocolVersion = protocolVersion;
-    connection.serverAddress = serverAddress;
+  #handshake(reader, connection) {
+    connection.protocolVersion = reader.varInt();
+    connection.serverAddress = reader.string();
+    reader.bytes(2); // port
+    const nextState = reader.varInt();
+
     if (nextState === 1) connection.state = "status";
     else if (nextState === 2 || nextState === 3) connection.state = "login";
     else this.#disconnect(connection, "Bad handshake");
   }
 
-  #parseHandshake(buffer) {
-    let offset = VarInt.read(buffer, 0).s;
-    const protocolVersion = VarInt.read(buffer, offset);
-    offset += protocolVersion.s;
-    const serverAddress = PacketParser.readString(buffer, offset);
-    offset += serverAddress.s;
-    offset += 2; // port (UInt16BE)
-    const nextState = VarInt.read(buffer, offset);
-    return { protocolVersion: protocolVersion.v, serverAddress: serverAddress.v, nextState: nextState.v };
-  }
-
   // --- Status ---
 
-  async #status(packet, connection) {
-    if (packet.id === 0x00) this.#sendStatus(connection);
-    else if (packet.id === 0x01) await this.#ping(packet.data, connection);
-  }
-
   #sendStatus(connection) {
+    const { protocolVersion } = connection;
     const response = {
-      version: { name: "1.21", protocol: connection.protocolVersion },
+      version: { name: "1.21", protocol: protocolVersion },
       players: { max: 0, online: 0, sample: [] },
       description: { text: "Minecraft Server" },
-      ...(this.#motdHandler?.(connection.protocolVersion) ?? {}),
+      ...(this.#motdHandler?.(protocolVersion) ?? {}),
     };
     response.description = this.#normalizeDescription(response.description);
-
-    const json = Buffer.from(JSON.stringify(response), "utf8");
-    this.#send(
-      connection,
-      Buffer.concat([VarInt.write(0x00), VarInt.write(json.length), json]),
-    );
+    this.#send(connection, 0x00, string(JSON.stringify(response)));
   }
 
-  async #ping(packetData, connection) {
-    const payload = packetData.slice(VarInt.read(packetData, 0).s);
-    let mode = this.#pingMode;
-    if (this.#pingHandler) {
-      try {
-        mode = this.#pingHandler(payload, connection.protocolVersion, connection.serverAddress);
-      } catch (e) {
-        console.error("Ping handler error:", e);
-      }
-    }
-    mode === "online"
-      ? this.#send(connection, Buffer.concat([VarInt.write(0x01), payload]))
-      : setTimeout(
-        () => {
-          if (!connection.socket.destroyed)
-            this.#send(
-              connection,
-              Buffer.concat([VarInt.write(0x01), Buffer.alloc(8)]),
-            );
-        },
-        3000 + Math.random() * 2000,
-      );
+  #ping(reader, connection) {
+    const payload = reader.bytes(reader.remaining);
+    const mode = this.#pingHandler
+      ? (this.#safely("Ping", this.#pingHandler, payload,
+          connection.protocolVersion, connection.serverAddress) ?? this.#pingMode)
+      : this.#pingMode;
+
+    const pong = (data) => {
+      if (!connection.socket.destroyed) this.#send(connection, 0x01, data);
+    };
+    if (mode === "online") pong(payload);
+    else setTimeout(pong, 3000 + Math.random() * 2000, Buffer.alloc(8));
   }
 
   // --- Login ---
 
-  async #login(packet, connection) {
-    if (packet.id === 0x00) await this.#loginStart(packet.data, connection);
-    else if (packet.id === 0x01)
-      await this.#encryptionResponse(packet.data, connection);
-    else if (packet.id === 0x03) await this.#loginAcknowledged(connection);
-  }
+  #loginStart(reader, connection) {
+    connection.username = reader.string();
+    const { protocolVersion } = connection;
 
-  async #loginStart(buffer, connection) {
-    connection.username = PacketParser.readString(
-      buffer,
-      VarInt.read(buffer, 0).s,
-    ).v;
-    this.#sendEncryptionRequest(connection);
-  }
+    if (protocolVersion >= PROTOCOL.X25519) {
+      const { publicKey, privateKey } = crypto.generateKeyPairSync("x25519");
+      const serverDer = publicKey.export({ type: "spki", format: "der" });
+      const salt = crypto.randomBytes(8);
+      connection.keyExchange = { privateKey, serverDer, salt };
+      return this.#send(connection, 0x01,
+        salt, string(KEY_SERVER_ID), byteArray(serverDer), bool(true));
+    }
 
-  #sendEncryptionRequest(connection) {
     connection.verificationToken = crypto.randomBytes(4);
-
-    // Encryption Request format changed at protocol 764
-    const packet =
-      connection.protocolVersion > 763
-        ? Buffer.concat([
-          VarInt.write(0x01),
-          PacketParser.writeString(""),
-          PacketParser.writeByteArray(this.#keys.publicKey),
-          PacketParser.writeByteArray(connection.verificationToken),
-          Buffer.from([0x01]), // should_authenticate = true
-        ])
-        : Buffer.concat([
-          VarInt.write(0x01),
-          PacketParser.writeString(""),
-          VarInt.write(this.#keys.publicKey.length),
-          this.#keys.publicKey,
-          VarInt.write(4),
-          connection.verificationToken,
-        ]);
-
-    this.#send(connection, packet);
+    this.#send(connection, 0x01,
+      string(""),
+      byteArray(this.#keys.publicKey),
+      byteArray(connection.verificationToken),
+      // should_authenticate
+      ...(protocolVersion >= PROTOCOL.TRANSFER ? [bool(true)] : []),
+    );
   }
 
-  async #encryptionResponse(buffer, connection) {
-    const { decryptedSecret, decryptedToken } =
-      this.#parseEncryptionResponse(buffer);
-
-    if (
-      decryptedToken.length > 0 &&
-      !decryptedToken.equals(connection.verificationToken)
-    ) {
-      return this.#disconnect(connection, "Bad token");
-    }
-
-    connection.sharedSecret = decryptedSecret;
-
-    try {
-      connection.gameProfile = await this.#authenticate(
-        connection.username,
-        this.#hash(decryptedSecret),
+  /** RSA login, used before 26.4. */
+  async #encryptionResponse(reader, connection) {
+    const decrypt = (data) =>
+      crypto.privateDecrypt(
+        { key: this.#keys.privateKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+        data,
       );
+    const secret = decrypt(reader.byteArray());
+
+    if (reader.remaining) {
+      const token = reader.byteArray();
+      if (token.length && !decrypt(token).equals(connection.verificationToken)) {
+        return this.#disconnect(connection, "Bad token");
+      }
+    }
+
+    if (!(await this.#authenticate(connection, this.#hash(secret)))) return;
+
+    const aes = { key: secret, iv: secret };
+    this.#enableEncryption(connection, aes, aes);
+    this.#finishLogin(connection);
+  }
+
+  /** X25519 login, used from 26.4. */
+  async #keyResponse(reader, connection) {
+    const exchange = connection.keyExchange;
+    if (!exchange) return this.#disconnect(connection, "Unexpected key packet");
+    connection.keyExchange = null;
+
+    const clientDer = reader.byteArray();
+    const signature = reader.bytes(32);
+    const keys = deriveSessionKeys({
+      ...exchange,
+      clientDer,
+      username: connection.username,
+      protocolVersion: connection.protocolVersion,
+    });
+
+    if (signature.length !== 32 || !crypto.timingSafeEqual(signature, keys.digest)) {
+      return this.#disconnect(connection, "Bad signature");
+    }
+
+    if (!(await this.#authenticate(connection, keys.serverId))) return;
+
+    connection.pendingKeys = keys;
+    this.#send(connection, 0x06, bool(true)); // apply_options: encryption
+  }
+
+  #optionsApplied(connection) {
+    const keys = connection.pendingKeys;
+    if (!keys) return;
+    connection.pendingKeys = null;
+    this.#enableEncryption(connection, keys.outbound, keys.inbound);
+    this.#finishLogin(connection);
+  }
+
+  /** Loads the profile from Mojang. Disconnects and returns false on failure. */
+  async #authenticate(connection, serverId) {
+    const query = new URLSearchParams({ username: connection.username, serverId });
+    try {
+      const res = await fetch(
+        `https://sessionserver.mojang.com/session/minecraft/hasJoined?${query}`,
+      );
+      if (res.status !== 200) throw new Error(`Mojang API: ${res.status}`);
+      connection.gameProfile = await res.json();
+      return true;
     } catch {
-      return this.#disconnect(connection, "Authentication failed");
+      this.#disconnect(connection, "Authentication failed");
+      return false;
     }
+  }
 
-    this.#enableEncryption(connection);
+  #finishLogin(connection) {
+    const { protocolVersion, serverAddress } = connection;
+    const args = [connection.gameProfile, protocolVersion, serverAddress];
 
-    // Check for redirect first
-    if (this.#redirectHandler) {
-      try {
-        const target = this.#redirectHandler(
-          connection.gameProfile,
-          connection.protocolVersion,
-          connection.serverAddress,
-        );
-        if (target?.host && typeof target.port === "number") {
-          connection.redirectTarget = target;
-          this.#sendLoginSuccess(connection);
-          return;
-        }
-      } catch (e) {
-        console.error("Redirect handler error:", e);
+    if (protocolVersion >= PROTOCOL.TRANSFER) {
+      const target = this.#safely("Redirect", this.#redirectHandler, ...args);
+      if (target?.host && typeof target.port === "number") {
+        connection.redirectTarget = target;
+        return this.#send(connection, 0x02,
+          gameProfile(connection.gameProfile, protocolVersion));
       }
     }
 
-    // Otherwise disconnect with custom or default message
-    let message = "Disconnected.";
-    if (this.#connectHandler) {
-      try {
-        const result = this.#connectHandler(
-          connection.gameProfile,
-          connection.protocolVersion,
-          connection.serverAddress,
-        );
-        if (result != null) message = result;
-      } catch (e) {
-        console.error("Connect handler error:", e);
-      }
-    }
-    this.#disconnect(connection, message);
+    const message = this.#safely("Connect", this.#connectHandler, ...args);
+    this.#disconnect(connection, message ?? "Disconnected.");
   }
 
-  #sendLoginSuccess(connection) {
-    const profileData = PacketParser.writeGameProfile(
-      connection.gameProfile,
-      connection.protocolVersion,
-    );
-    const packet = Buffer.concat([VarInt.write(0x02), profileData]);
-    this.#send(connection, packet);
-  }
-
-  async #loginAcknowledged(connection) {
+  #loginAcknowledged(connection) {
     connection.state = "configuration";
-    if (connection.redirectTarget) this.#sendTransfer(connection);
-  }
+    const target = connection.redirectTarget;
+    if (!target) return;
 
-  #sendTransfer(connection) {
-    this.#send(
-      connection,
-      Buffer.concat([
-        VarInt.write(0x0b),
-        PacketParser.writeString(connection.redirectTarget.host),
-        VarInt.write(connection.redirectTarget.port),
-      ]),
+    const is264 = connection.protocolVersion >= PROTOCOL.X25519;
+    this.#send(connection, is264 ? 0x0c : 0x0b,
+      string(target.host),
+      varInt(target.port),
+      ...(is264 ? [varInt(0)] : []), // empty property map
     );
-    setTimeout(() => connection.socket.end(), 100);
+    this.#close(connection);
   }
 
   // --- Crypto ---
 
-  #parseEncryptionResponse(buffer) {
-    let offset = VarInt.read(buffer, 0).s;
-    const encryptedSecret = PacketParser.readByteArray(buffer, offset);
-    offset += encryptedSecret.s;
-    const encryptedToken =
-      offset < buffer.length
-        ? PacketParser.readByteArray(buffer, offset).v
-        : Buffer.alloc(0);
-
-    const decrypt = (data) =>
-      crypto.privateDecrypt(
-        {
-          key: this.#keys.privateKey,
-          padding: crypto.constants.RSA_PKCS1_PADDING,
-        },
-        data,
-      );
-
-    return {
-      decryptedSecret: decrypt(encryptedSecret.v),
-      decryptedToken:
-        encryptedToken.length > 0 ? decrypt(encryptedToken) : encryptedToken,
-    };
+  /** Minecraft's signed hex SHA-1 (the server ID is empty). */
+  #hash(secret) {
+    const hex = crypto.createHash("sha1")
+      .update(secret)
+      .update(this.#keys.publicKey)
+      .digest("hex");
+    return BigInt.asIntN(160, BigInt(`0x${hex}`)).toString(16);
   }
 
-  #hash(sharedSecret) {
-    const hash = crypto.createHash("sha1");
-    hash.update(Buffer.alloc(0));
-    hash.update(sharedSecret);
-    hash.update(this.#keys.publicKey);
-    const hex = hash.digest("hex");
-    const big = BigInt("0x" + hex);
-    return (big >= 1n << 159n ? big - (1n << 160n) : big).toString(16);
-  }
-
-  async #authenticate(username, serverHash) {
-    const url = `https://sessionserver.mojang.com/session/minecraft/hasJoined?username=${encodeURIComponent(username)}&serverId=${serverHash}`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Mojang API error: ${res.status}`);
-    return res.json();
-  }
-
-  #enableEncryption(connection) {
-    connection.cipher = crypto.createCipheriv(
-      "aes-128-cfb8",
-      connection.sharedSecret,
-      connection.sharedSecret,
-    );
-    connection.decipher = crypto.createDecipheriv(
-      "aes-128-cfb8",
-      connection.sharedSecret,
-      connection.sharedSecret,
-    );
+  #enableEncryption(connection, outbound, inbound) {
+    connection.cipher = crypto.createCipheriv("aes-128-cfb8", outbound.key, outbound.iv);
+    connection.decipher = crypto.createDecipheriv("aes-128-cfb8", inbound.key, inbound.iv);
   }
 
   // --- Send / Disconnect ---
 
-  #send(connection, data) {
-    connection.write(Buffer.concat([VarInt.write(data.length), data]));
+  #send(connection, id, ...parts) {
+    connection.write(byteArray(Buffer.concat([varInt(id), ...parts])));
   }
 
   #disconnect(connection, reason) {
-    const normalized = this.#normalizeDescription(reason);
-    const body = Buffer.from(JSON.stringify(normalized), "utf8");
-    this.#send(
-      connection,
-      Buffer.concat([VarInt.write(0x00), VarInt.write(body.length), body]),
-    );
+    const json = JSON.stringify(this.#normalizeDescription(reason));
+    this.#send(connection, 0x00, string(json));
+    this.#close(connection);
+  }
+
+  #close(connection) {
     setTimeout(() => connection.socket.end(), 100);
   }
 
@@ -577,42 +581,18 @@ export default class MCConnect {
     return normalized;
   }
 
-  #parseColorCodes(string) {
-    const COLOR_MAP = {
-      0: "black",
-      1: "dark_blue",
-      2: "dark_green",
-      3: "dark_aqua",
-      4: "dark_red",
-      5: "dark_purple",
-      6: "gold",
-      7: "gray",
-      8: "dark_gray",
-      9: "blue",
-      a: "green",
-      b: "aqua",
-      c: "red",
-      d: "light_purple",
-      e: "yellow",
-      f: "white",
-    };
-
+  #parseColorCodes(input) {
     const parts = [];
     let current = { text: "" };
 
-    for (let i = 0; i < string.length; i++) {
-      if (string[i] === "§" && i + 1 < string.length) {
+    for (let i = 0; i < input.length; i++) {
+      if (input[i] === "§" && i + 1 < input.length) {
         if (current.text) parts.push(current);
-        const code = string[++i].toLowerCase();
-        current =
-          code === "r"
-            ? { text: "" }
-            : {
-              text: "",
-              ...(COLOR_MAP[code] ? { color: COLOR_MAP[code] } : {}),
-            };
+        const code = input[++i].toLowerCase();
+        const color = /[0-9a-f]/.test(code) && COLORS[parseInt(code, 16)];
+        current = { text: "", ...(color && { color }) };
       } else {
-        current.text += string[i];
+        current.text += input[i];
       }
     }
 
